@@ -50,7 +50,7 @@ jobs:
           x86_64-w64-mingw32-gcc -O2 -Wall -municode -mwindows -static \
             -DAPP_VERSION_NUM=${{ steps.ver.outputs.version }} \
             -o ClickFix.exe ClickFix.c ClickFix.res \
-            -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt
+            -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt -lgdi32
           sha256sum ClickFix.exe > ClickFix.exe.sha256
           cat ClickFix.exe.sha256
 
