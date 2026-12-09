@@ -21,6 +21,7 @@
 - Отдельные настройки для левой, правой и средней кнопки (порог 30–200 мс).
 - Защита от ложного «назад»: если у мыши при нажатии правой кнопки иногда срабатывает боковая кнопка «назад», такое срабатывание блокируется. Боковые кнопки можно и полностью отключить.
 - Пауза одним кликом — например, на время игры.
+- **Тестер кликов** — окно, где видно каждое нажатие, паузу между нажатиями в миллисекундах и что сделал ClickFix. Помогает убедиться, что мышь «дребезжит», и подобрать порог.
 - **Автообновление**: программа сама проверяет новые версии на GitHub (при запуске и раз в сутки), сообщает о них и обновляется в один клик.
 - Интерфейс на русском и английском (выбирается автоматически или вручную).
 - Счётчик заблокированных ложных кликов — видно, насколько мышь «больна».
@@ -45,6 +46,7 @@
 | Средняя кнопка → Фильтровать | Включает фильтр для колеса (по умолчанию выключен). |
 | Боковые кнопки | «Блокировать «назад», если он срабатывает от правого клика» — боковая кнопка, нажатая вместе с правой (или в пределах 150 мс), игнорируется. Обычное нажатие «назад» срабатывает с задержкой ~60 мс. Можно также отключить боковые кнопки полностью. |
 | Обновления | «Проверить обновления сейчас» и «Проверять обновления автоматически». Если найдена новая версия, появится уведомление: нажмите на него, программа скачает новую версию и перезапустится. |
+| Тестер кликов | Окно для проверки мыши. Кликайте в нём: строки с «ЗАБЛОКИРОВАНО» — ложные клики, которые отсёк ClickFix; «⚠ слишком быстро» — подозрительно быстрые нажатия, которые прошли (стоит поднять порог). Можно открыть и командой `ClickFix.exe /tester`. |
 | Пауза | Временно выключает фильтр, значок в трее становится серым со знаком паузы. |
 | Язык / Language | Автоматически, русский или английский. |
 | Запускать вместе с Windows | Добавляет программу в автозагрузку. |
@@ -64,14 +66,14 @@ MinGW-w64:
 
 ```
 x86_64-w64-mingw32-windres ClickFix.rc -O coff -o ClickFix.res
-x86_64-w64-mingw32-gcc -O2 -municode -mwindows -static -o ClickFix.exe ClickFix.c ClickFix.res -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt
+x86_64-w64-mingw32-gcc -O2 -municode -mwindows -static -o ClickFix.exe ClickFix.c ClickFix.res -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt -lgdi32
 ```
 
 Visual Studio (Developer Command Prompt):
 
 ```
 rc ClickFix.rc
-cl /O2 /utf-8 ClickFix.c ClickFix.res user32.lib shell32.lib setupapi.lib advapi32.lib winhttp.lib bcrypt.lib /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup
+cl /O2 /utf-8 ClickFix.c ClickFix.res user32.lib shell32.lib setupapi.lib advapi32.lib winhttp.lib bcrypt.lib gdi32.lib /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup
 ```
 
 ### Для разработчика: выпуск новой версии
@@ -103,6 +105,7 @@ This is usually caused by a worn-out microswitch ("switch bounce"). ClickFix fil
 - Separate settings for the left, right and middle buttons (threshold 30–200 ms).
 - False "back" protection: if the side "back" button sometimes fires when you press the right button, that event is blocked. Side buttons can also be disabled completely.
 - One-click pause, e.g. while gaming.
+- **Click tester** — a window that shows every press, the gap between presses in milliseconds and what ClickFix did with it. Helps confirm the chatter and pick a threshold.
 - **Auto-update**: checks GitHub for new versions (at startup and once a day), notifies you and updates itself in one click.
 - Russian and English interface (automatic or manual).
 - Counter of blocked false clicks.
@@ -127,6 +130,7 @@ This is usually caused by a worn-out microswitch ("switch bounce"). ClickFix fil
 | Middle button → Filter | Enables the filter for the wheel button (off by default). |
 | Side buttons | "Block back when it fires from a right click" — a side-button press that comes together with a right click (or within 150 ms) is ignored. A normal "back" press fires with a ~60 ms delay. Side buttons can also be disabled completely. |
 | Updates | "Check for updates now" and "Check for updates automatically". When a new version is found, a notification appears: click it and the program downloads the new version and restarts. |
+| Click tester | A window for checking the mouse. Click inside it: "BLOCKED" lines are false clicks ClickFix filtered out; "⚠ too fast" marks suspiciously fast presses that got through (raise the threshold). Can also be opened with `ClickFix.exe /tester`. |
 | Pause | Temporarily disables the filter; the tray icon turns grey with a pause sign. |
 | Язык / Language | Automatic, Russian or English. |
 | Start with Windows | Adds the program to autostart. |
@@ -144,14 +148,14 @@ MinGW-w64:
 
 ```
 x86_64-w64-mingw32-windres ClickFix.rc -O coff -o ClickFix.res
-x86_64-w64-mingw32-gcc -O2 -municode -mwindows -static -o ClickFix.exe ClickFix.c ClickFix.res -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt
+x86_64-w64-mingw32-gcc -O2 -municode -mwindows -static -o ClickFix.exe ClickFix.c ClickFix.res -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt -lgdi32
 ```
 
 Visual Studio (Developer Command Prompt):
 
 ```
 rc ClickFix.rc
-cl /O2 /utf-8 ClickFix.c ClickFix.res user32.lib shell32.lib setupapi.lib advapi32.lib winhttp.lib bcrypt.lib /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup
+cl /O2 /utf-8 ClickFix.c ClickFix.res user32.lib shell32.lib setupapi.lib advapi32.lib winhttp.lib bcrypt.lib gdi32.lib /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup
 ```
 
 ### Releasing a new version

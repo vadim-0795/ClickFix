@@ -33,6 +33,7 @@
 #define WM_BLOCKED   (WM_APP + 2)
 #define WM_UPD_CHECKED (WM_APP + 3)   // wParam: 0 latest, 1 new, 2 error; lParam: manual
 #define WM_UPD_DOWNLOADED (WM_APP + 4) // wParam: 1 ok
+#define WM_TESTER_EV (WM_APP + 5)     // new events in the click tester buffer
 #ifndef NIN_BALLOONUSERCLICK
 #define NIN_BALLOONUSERCLICK (WM_USER + 5)
 #endif
@@ -43,6 +44,8 @@
 #define ID_BATREFR   1004
 #define ID_PAUSE     1005
 #define ID_ABOUT     1006
+#define ID_TESTER    1007
+#define ID_TESTER_CLEAR 4001
 #define ID_THR_L     2000
 #define ID_THR_R     2100
 #define ID_THR_M     2200
@@ -86,7 +89,9 @@ enum {
     TX_TIP_BAT, TX_PAUSED, TX_ABOUT_TEXT, TX_DEVICE, TX_MS,
     TX_SIDE, TX_SIDE_GUARD, TX_SIDE_OFF, TX_SIDE_BLOCKED,
     TX_UPD_MENU, TX_UPD_CHECK, TX_UPD_AUTO, TX_UPD_INSTALL, TX_UPD_AVAIL_T, TX_UPD_AVAIL,
-    TX_UPD_NONE, TX_UPD_ERR, TX_UPD_ASK, TX_UPD_FAIL, TX_UPD_DONE_T, TX_UPD_DONE, TX_UPD_BUSY, TX_COUNT
+    TX_UPD_NONE, TX_UPD_ERR, TX_UPD_ASK, TX_UPD_FAIL, TX_UPD_DONE_T, TX_UPD_DONE, TX_UPD_BUSY,
+    TX_TESTER, TX_TESTER_HINT, TX_CLEAR, TX_B_LEFT, TX_B_RIGHT, TX_B_MIDDLE, TX_B_BACK, TX_B_FWD,
+    TX_EV_DOWN, TX_EV_UP, TX_RES_BLOCK, TX_RES_DELAY, TX_RES_FAST, TX_GAP, TX_HOLD, TX_STATS, TX_STATS_NONE, TX_COUNT
 };
 static const wchar_t *STR[2][TX_COUNT] = {
   { // Русский
@@ -111,7 +116,16 @@ static const wchar_t *STR[2][TX_COUNT] = {
     L"Не удалось проверить обновления. Проверьте подключение к интернету.",
     L"Скачать и установить ClickFix %ls?\nПрограмма перезапустится сама.",
     L"Не удалось установить обновление автоматически.\nОткрыть страницу загрузки, чтобы скачать вручную?",
-    L"ClickFix обновлён", L"Установлена версия %ls.", L"Загрузка обновления…"
+    L"ClickFix обновлён", L"Установлена версия %ls.", L"Загрузка обновления…",
+    L"Тестер кликов",
+    L"Кликайте кнопками мыши в этом окне. «Пауза» — время от отпускания кнопки до следующего нажатия. "
+    L"Человек не может нажать быстрее ~80 мс: более короткие паузы — это дребезг кнопки. "
+    L"Если быстрые ложные клики проходят (⚠), увеличьте порог для этой кнопки.",
+    L"Очистить", L"Левая", L"Правая", L"Средняя", L"Назад", L"Вперёд",
+    L"нажата", L"отпущена", L"ЗАБЛОКИРОВАНО", L"отложено", L"⚠ слишком быстро",
+    L"пауза %lu мс", L"удержание %lu мс",
+    L"%ls: нажатий %ld, заблокировано %ld, мин. пауза %ls",
+    L"Пока нет нажатий — кликните в этом окне."
   },
   { // English
     L"Blocked: left %ld, right %ld, middle %ld",
@@ -135,7 +149,16 @@ static const wchar_t *STR[2][TX_COUNT] = {
     L"Could not check for updates. Please check your internet connection.",
     L"Download and install ClickFix %ls?\nThe program will restart by itself.",
     L"Could not install the update automatically.\nOpen the download page to get it manually?",
-    L"ClickFix updated", L"Version %ls installed.", L"Downloading update…"
+    L"ClickFix updated", L"Version %ls installed.", L"Downloading update…",
+    L"Click tester",
+    L"Click any mouse buttons inside this window. \"Gap\" is the time from releasing a button to the next press. "
+    L"A human can't press faster than ~80 ms: shorter gaps are switch chatter. "
+    L"If fast false clicks get through (⚠), raise the threshold for that button.",
+    L"Clear", L"Left", L"Right", L"Middle", L"Back", L"Forward",
+    L"down", L"up", L"BLOCKED", L"held", L"⚠ too fast",
+    L"gap %lu ms", L"held %lu ms",
+    L"%ls: presses %ld, blocked %ld, min gap %ls",
+    L"No presses yet — click inside this window."
   }
 };
 static DWORD g_langSetting = 0;  // 0 auto, 1 ru, 2 en
@@ -412,33 +435,204 @@ static BOOL FilterSide(SideState *x, BOOL down, DWORD t) {
     return FALSE;
 }
 
-static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && !g_paused) {
-        MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT *)lp;
-        if (!(m->flags & LLMHF_INJECTED)) {
-            BOOL block = FALSE;
-            if (wp == WM_RBUTTONDOWN || wp == WM_RBUTTONUP) {
-                g_rightPhysDown = (wp == WM_RBUTTONDOWN);
-                g_rightLastT = m->time;
-                if (g_sideGuard && wp == WM_RBUTTONDOWN) { CancelSide(&g_x1); CancelSide(&g_x2); }
-            }
-            switch (wp) {
-                case WM_LBUTTONDOWN: block = Filter(&g_left,   TRUE,  m->time); break;
-                case WM_LBUTTONUP:   block = Filter(&g_left,   FALSE, m->time); break;
-                case WM_RBUTTONDOWN: block = Filter(&g_right,  TRUE,  m->time); break;
-                case WM_RBUTTONUP:   block = Filter(&g_right,  FALSE, m->time); break;
-                case WM_MBUTTONDOWN: block = Filter(&g_middle, TRUE,  m->time); break;
-                case WM_MBUTTONUP:   block = Filter(&g_middle, FALSE, m->time); break;
-                case WM_XBUTTONDOWN:
-                case WM_XBUTTONUP: {
-                    SideState *x = HIWORD(m->mouseData) == XBUTTON2 ? &g_x2 : &g_x1;
-                    block = FilterSide(x, wp == WM_XBUTTONDOWN, m->time);
-                    break;
-                }
-            }
-            if (block) return 1;
+// ---------------------------------------------------------------- click tester
+// A window that logs every physical button event inside it, with the gap since the
+// previous release and what ClickFix did with it. Helps to see the chatter and pick a threshold.
+enum { BT_LEFT, BT_RIGHT, BT_MIDDLE, BT_BACK, BT_FWD, BT_N };
+enum { RES_PASS, RES_BLOCK, RES_DELAY };
+typedef struct { BYTE btn, down, result; DWORD value; } TestEv;  // value: gap (down) or hold (up), 0 = n/a
+
+static HWND g_tester, g_tHint, g_tStats, g_tList, g_tClear;
+static HFONT g_tFontUi, g_tFontMono;
+static TestEv g_tBuf[256];
+static unsigned g_tHead = 0, g_tTail = 0;  // ring buffer, hook and window share the main thread
+static DWORD g_tLastDown[BT_N], g_tLastUp[BT_N];
+static BOOL  g_tTracking[BT_N];            // the press was inside the tester, so log its release too
+static LONG  g_tPresses[BT_N], g_tBlocked[BT_N];
+static DWORD g_tMinGap[BT_N];
+
+static void TesterRecord(int btn, BOOL down, int result, DWORD t, POINT pt) {
+    if (!g_tester) return;
+    if (down) {
+        if (GetAncestor(WindowFromPoint(pt), GA_ROOT) != g_tester) { g_tTracking[btn] = FALSE; return; }
+        g_tTracking[btn] = TRUE;
+    } else if (!g_tTracking[btn]) {
+        return;
+    }
+    TestEv *e = &g_tBuf[g_tHead % 256];
+    e->btn = (BYTE)btn; e->down = (BYTE)down; e->result = (BYTE)result;
+    if (down) {
+        e->value = g_tLastUp[btn] ? t - g_tLastUp[btn] : 0;
+        g_tLastDown[btn] = t;
+    } else {
+        e->value = g_tLastDown[btn] ? t - g_tLastDown[btn] : 0;
+        g_tLastUp[btn] = t;
+    }
+    g_tHead++;
+    if (g_tHead - g_tTail > 256) g_tTail = g_tHead - 256;
+    PostMessageW(g_wnd, WM_TESTER_EV, 0, 0);
+}
+
+static void TesterUpdateStats(void) {
+    static const int names[BT_N] = {TX_B_LEFT, TX_B_RIGHT, TX_B_MIDDLE, TX_B_BACK, TX_B_FWD};
+    wchar_t all[1024] = L"", line[200], gap[32];
+    for (int i = 0; i < BT_N; i++) {
+        if (!g_tPresses[i] && !g_tBlocked[i]) continue;
+        if (g_tMinGap[i]) swprintf(gap, 32, L"%lu %ls", g_tMinGap[i], T(TX_MS)); else wcscpy(gap, L"—");
+        swprintf(line, 200, T(TX_STATS), T(names[i]), g_tPresses[i], g_tBlocked[i], gap);
+        if (all[0]) wcsncat(all, L"\r\n", 1023 - wcslen(all));
+        wcsncat(all, line, 1023 - wcslen(all));
+    }
+    SetWindowTextW(g_tStats, all[0] ? all : T(TX_STATS_NONE));
+}
+
+static void TesterFlushEvents(void) {
+    static const int names[BT_N] = {TX_B_LEFT, TX_B_RIGHT, TX_B_MIDDLE, TX_B_BACK, TX_B_FWD};
+    if (!g_tester) { g_tTail = g_tHead; return; }
+    SendMessageW(g_tList, WM_SETREDRAW, FALSE, 0);
+    while (g_tTail != g_tHead) {
+        TestEv *e = &g_tBuf[g_tTail % 256];
+        g_tTail++;
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t val[48] = L"", res[48] = L"", line[256];
+        if (e->value) swprintf(val, 48, e->down ? T(TX_GAP) : T(TX_HOLD), e->value);
+        if (e->result == RES_BLOCK) wcscpy(res, T(TX_RES_BLOCK));
+        else if (e->result == RES_DELAY) wcscpy(res, T(TX_RES_DELAY));
+        else if (e->down && e->value && e->value < 80) wcscpy(res, T(TX_RES_FAST));
+        swprintf(line, 256, L"%02d:%02d:%02d.%03d  %-8ls %-9ls %-18ls %ls",
+                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                 T(names[e->btn]), e->down ? T(TX_EV_DOWN) : T(TX_EV_UP), val, res);
+        SendMessageW(g_tList, LB_INSERTSTRING, 0, (LPARAM)line);
+        if (e->down) {
+            if (e->result == RES_BLOCK) g_tBlocked[e->btn]++; else g_tPresses[e->btn]++;
+            if (e->value && (!g_tMinGap[e->btn] || e->value < g_tMinGap[e->btn])) g_tMinGap[e->btn] = e->value;
         }
     }
+    while (SendMessageW(g_tList, LB_GETCOUNT, 0, 0) > 500)
+        SendMessageW(g_tList, LB_DELETESTRING, 500, 0);
+    SendMessageW(g_tList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_tList, NULL, TRUE);
+    TesterUpdateStats();
+}
+
+static void TesterClear(void) {
+    SendMessageW(g_tList, LB_RESETCONTENT, 0, 0);
+    ZeroMemory(g_tPresses, sizeof(g_tPresses)); ZeroMemory(g_tBlocked, sizeof(g_tBlocked));
+    ZeroMemory(g_tMinGap, sizeof(g_tMinGap));
+    ZeroMemory(g_tLastDown, sizeof(g_tLastDown)); ZeroMemory(g_tLastUp, sizeof(g_tLastUp));
+    TesterUpdateStats();
+}
+
+static void TesterLayout(HWND h) {
+    RECT rc; GetClientRect(h, &rc);
+    int w = rc.right, H = rc.bottom, m = 10;
+    MoveWindow(g_tHint,  m, m, w - 2 * m, 52, TRUE);
+    MoveWindow(g_tStats, m, m + 58, w - 2 * m, 84, TRUE);
+    MoveWindow(g_tList,  m, m + 148, w - 2 * m, H - (m + 148) - 44, TRUE);
+    MoveWindow(g_tClear, w - m - 110, H - 36, 110, 28, TRUE);
+}
+
+static LRESULT CALLBACK TesterProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE hi = ((CREATESTRUCTW *)lp)->hInstance;
+        g_tFontUi = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        g_tFontMono = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
+                                  FIXED_PITCH | FF_MODERN, L"Consolas");
+        g_tHint  = CreateWindowW(L"STATIC", T(TX_TESTER_HINT), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, NULL, hi, NULL);
+        g_tStats = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_SUNKEN, 0, 0, 0, 0, h, NULL, hi, NULL);
+        g_tList  = CreateWindowW(L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT | LBS_NOSEL,
+                                 0, 0, 0, 0, h, NULL, hi, NULL);
+        g_tClear = CreateWindowW(L"BUTTON", T(TX_CLEAR), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_TESTER_CLEAR, hi, NULL);
+        SendMessageW(g_tHint,  WM_SETFONT, (WPARAM)g_tFontUi, FALSE);
+        SendMessageW(g_tStats, WM_SETFONT, (WPARAM)g_tFontMono, FALSE);
+        SendMessageW(g_tList,  WM_SETFONT, (WPARAM)g_tFontMono, FALSE);
+        SendMessageW(g_tClear, WM_SETFONT, (WPARAM)g_tFontUi, FALSE);
+        return 0;
+    }
+    case WM_SIZE: TesterLayout(h); return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO *)lp)->ptMinTrackSize.x = 520; ((MINMAXINFO *)lp)->ptMinTrackSize.y = 360; return 0;
+    case WM_CTLCOLORSTATIC: SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_TESTER_CLEAR) TesterClear();
+        return 0;
+    case WM_DESTROY:
+        if (g_tFontMono) { DeleteObject(g_tFontMono); g_tFontMono = NULL; }
+        g_tester = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void OpenTester(void) {
+    if (g_tester) { ShowWindow(g_tester, SW_RESTORE); SetForegroundWindow(g_tester); return; }
+    static BOOL registered = FALSE;
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    if (!registered) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = TesterProc; wc.hInstance = hi; wc.lpszClassName = L"ClickFixTester";
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon   = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        RegisterClassExW(&wc);
+        registered = TRUE;
+    }
+        ZeroMemory(g_tPresses, sizeof(g_tPresses)); ZeroMemory(g_tBlocked, sizeof(g_tBlocked));
+    ZeroMemory(g_tMinGap, sizeof(g_tMinGap)); ZeroMemory(g_tTracking, sizeof(g_tTracking));
+    ZeroMemory(g_tLastDown, sizeof(g_tLastDown)); ZeroMemory(g_tLastUp, sizeof(g_tLastUp));
+    g_tTail = g_tHead;
+    wchar_t title[64];
+    swprintf(title, 64, L"ClickFix %ls — %ls", APP_VERSION, T(TX_TESTER));
+    g_tester = CreateWindowExW(0, L"ClickFixTester", title, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
+                               CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, NULL, NULL, hi, NULL);
+    if (!g_tester) return;
+    TesterUpdateStats();
+    ShowWindow(g_tester, SW_SHOWNORMAL);
+    SetForegroundWindow(g_tester);
+}
+
+static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
+    MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT *)lp;
+    if (code != HC_ACTION || wp == WM_MOUSEMOVE || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL ||
+        (m->flags & LLMHF_INJECTED))
+        return CallNextHookEx(g_hook, code, wp, lp);
+
+    BOOL block = FALSE, delayed = FALSE, down = FALSE;
+    int btn = -1;
+    if (!g_paused && (wp == WM_RBUTTONDOWN || wp == WM_RBUTTONUP)) {
+        g_rightPhysDown = (wp == WM_RBUTTONDOWN);
+        g_rightLastT = m->time;
+        if (g_sideGuard && wp == WM_RBUTTONDOWN) { CancelSide(&g_x1); CancelSide(&g_x2); }
+    }
+    BtnState *b = NULL;
+    switch (wp) {
+        case WM_LBUTTONDOWN: down = TRUE; /* fall through */
+        case WM_LBUTTONUP:   b = &g_left;   btn = BT_LEFT;   break;
+        case WM_RBUTTONDOWN: down = TRUE; /* fall through */
+        case WM_RBUTTONUP:   b = &g_right;  btn = BT_RIGHT;  break;
+        case WM_MBUTTONDOWN: down = TRUE; /* fall through */
+        case WM_MBUTTONUP:   b = &g_middle; btn = BT_MIDDLE; break;
+        case WM_XBUTTONDOWN: down = TRUE; /* fall through */
+        case WM_XBUTTONUP: {
+            SideState *x = HIWORD(m->mouseData) == XBUTTON2 ? &g_x2 : &g_x1;
+            btn = x == &g_x2 ? BT_FWD : BT_BACK;
+            if (!g_paused) {
+                block = FilterSide(x, down, m->time);
+                delayed = block && (x->pendingDown || x->pendingUpAlso);
+            }
+            break;
+        }
+    }
+    if (b && !g_paused) {
+        block = Filter(b, down, m->time);
+        delayed = block && !down && b->pendingUp;
+    }
+    if (btn >= 0 && g_tester)
+        TesterRecord(btn, down, block ? (delayed ? RES_DELAY : RES_BLOCK) : RES_PASS, m->time, m->pt);
+    if (block) return 1;
     return CallNextHookEx(g_hook, code, wp, lp);
 }
 
@@ -774,6 +968,7 @@ static void ShowMenu(HWND h) {
     AppendMenuW(upd, MF_STRING, ID_UPD_CHECK, T(TX_UPD_CHECK));
     AppendMenuW(upd, MF_STRING | (g_updAuto ? MF_CHECKED : 0), ID_UPD_AUTO, T(TX_UPD_AUTO));
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)upd, T(TX_UPD_MENU));
+    AppendMenuW(menu, MF_STRING, ID_TESTER, T(TX_TESTER));
     AppendMenuW(menu, MF_STRING, ID_ABOUT, T(TX_ABOUT));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, ID_EXIT, T(TX_EXIT));
@@ -799,6 +994,7 @@ static void OnCommand(HWND h, UINT id) {
     else if (id == ID_AUTOSTART) SetAutostart(!IsAutostart());
     else if (id == ID_BATREFR) RefreshBattery();
     else if (id == ID_PAUSE) { FlushAll(); g_paused = !g_paused; }
+    else if (id == ID_TESTER) { OpenTester(); return; }
     else if (id == ID_ABOUT) {
         if (MessageBoxW(NULL, T(TX_ABOUT_TEXT), L"ClickFix", MB_YESNO | MB_ICONINFORMATION) == IDYES)
             ShellExecuteW(NULL, L"open", APP_URL, NULL, NULL, SW_SHOWNORMAL);
@@ -818,6 +1014,7 @@ static void OnCommand(HWND h, UINT id) {
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_BLOCKED: UpdateTip(); return 0;
+    case WM_TESTER_EV: TesterFlushEvents(); return 0;
     case WM_UPD_CHECKED: OnUpdateChecked((int)wp, (BOOL)lp); return 0;
     case WM_UPD_DOWNLOADED:
         if (wp) FinishInstall(h); else FailInstall();
@@ -907,6 +1104,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
         swprintf(s, 128, T(TX_UPD_DONE), APP_VERSION);
         ShowBalloon(0, T(TX_UPD_DONE_T), s, NIIF_INFO);
     }
+    if (cmd && wcsstr(cmd, L"/tester")) OpenTester();  // ClickFix.exe /tester opens the click tester
     // first update check 30 s after start (the network may not be up yet at logon)
     if (g_updAuto) SetTimer(g_wnd, TIMER_UPD, 30 * 1000, NULL);
 
