@@ -1,4 +1,4 @@
-// ClickFix 1.3 — mouse double-click chatter filter for Windows
+// ClickFix — mouse double-click chatter filter for Windows
 // https://github.com/vadim-0795/ClickFix   (MIT License)
 //
 // Если кнопка нажата снова слишком быстро после отпускания (меньше порога), это
@@ -11,11 +11,20 @@
 #include <setupapi.h>
 #include <devpropdef.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 
-#define APP_VERSION  L"1.3"
+// The version can be set at build time: -DAPP_VERSION_NUM=1.5 (GitHub Actions takes it from the release tag)
+#ifndef APP_VERSION_NUM
+#define APP_VERSION_NUM 1.4
+#endif
+#define WSTR2(x) L ## #x
+#define WSTR(x)  WSTR2(x)
+#define APP_VERSION  WSTR(APP_VERSION_NUM)
+#define IDI_APP        1   // icons from ClickFix.rc
+#define IDI_APP_PAUSED 2
 #define UPD_API      L"https://api.github.com/repos/vadim-0795/ClickFix/releases/latest"
 #define UPD_PAGE     L"https://github.com/vadim-0795/ClickFix/releases/latest"
 #define APP_URL      L"https://github.com/vadim-0795/ClickFix"
@@ -183,6 +192,7 @@ static volatile LONG g_sideBlocked = 0;
 static BOOL g_updAuto = TRUE;
 static wchar_t g_updTag[32] = L"";      // newest version found, e.g. "v1.4"
 static wchar_t g_updUrl[1024] = L"";    // its ClickFix.exe download URL
+static wchar_t g_updShaUrl[1024] = L""; // its .sha256 checksum file, if the release has one
 static wchar_t g_updNotified[32] = L"";
 static volatile LONG g_updBusy = 0;
 static int g_balloonKind = 0;           // 1 = update balloon
@@ -520,17 +530,21 @@ static DWORD WINAPI CheckThread(LPVOID manual) {
         const char *t = strstr(b.data, "\"tag_name\"");
         if (t && JsonString(t + 10, tag, sizeof(tag))) {
             // the first asset whose URL ends with .exe
+            // and the first one whose URL ends with .sha256 (published by GitHub Actions)
+            char sha[1024] = "";
             const char *p = b.data;
             while ((p = strstr(p, "\"browser_download_url\"")) != NULL) {
                 char u[1024];
                 if (JsonString(p + 22, u, sizeof(u))) {
                     size_t n = strlen(u);
-                    if (n > 4 && !_stricmp(u + n - 4, ".exe")) { strcpy(url, u); break; }
+                    if (!url[0] && n > 4 && !_stricmp(u + n - 4, ".exe")) strcpy(url, u);
+                    if (!sha[0] && n > 7 && !_stricmp(u + n - 7, ".sha256")) strcpy(sha, u);
                 }
                 p += 22;
             }
             MultiByteToWideChar(CP_UTF8, 0, tag, -1, g_updTag, 32);
             MultiByteToWideChar(CP_UTF8, 0, url, -1, g_updUrl, 1024);
+            MultiByteToWideChar(CP_UTF8, 0, sha, -1, g_updShaUrl, 1024);
             result = IsNewer(g_updTag) ? 1 : 0;
         }
         free(b.data);
@@ -552,13 +566,49 @@ static void ExePaths(wchar_t *exe, wchar_t *neu, wchar_t *old) {
     swprintf(old, MAX_PATH + 8, L"%ls.old", exe);
 }
 
+// SHA-256 of a buffer as 64 lowercase hex characters
+static BOOL Sha256Hex(const char *data, DWORD len, char out[65]) {
+    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE h = NULL;
+    UCHAR digest[32]; BOOL ok = FALSE;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) return FALSE;
+    if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0 &&
+        BCryptHashData(h, (PUCHAR)data, len, 0) == 0 &&
+        BCryptFinishHash(h, digest, sizeof(digest), 0) == 0) {
+        for (int i = 0; i < 32; i++) sprintf(out + i * 2, "%02x", digest[i]);
+        out[64] = 0;
+        ok = TRUE;
+    }
+    if (h) BCryptDestroyHash(h);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+// If the release has a .sha256 file, the download must match it
+static BOOL ChecksumOk(const Buf *exe) {
+    if (!g_updShaUrl[0]) return TRUE;  // older releases without a checksum
+    Buf s; BOOL ok = FALSE;
+    if (!HttpGet(g_updShaUrl, &s, 64 * 1024)) return FALSE;
+    char want[65] = "", got[65];
+    int n = 0;
+    for (const char *p = s.data; *p && n < 64; p++) {   // first 64 hex chars of the file
+        char c = *p;
+        if (c >= 'A' && c <= 'F') c += 32;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) want[n++] = c;
+        else if (n > 0) break;
+    }
+    want[n] = 0;
+    if (n == 64 && Sha256Hex(exe->data, exe->len, got)) ok = strcmp(want, got) == 0;
+    free(s.data);
+    return ok;
+}
+
 static DWORD WINAPI DownloadThread(LPVOID unused) {
     (void)unused;
     int ok = 0;
     Buf b;
     if (g_updUrl[0] && HttpGet(g_updUrl, &b, 32 * 1024 * 1024)) {
         // must look like a Windows program
-        if (b.len > 32 * 1024 && b.data[0] == 'M' && b.data[1] == 'Z') {
+        if (b.len > 32 * 1024 && b.data[0] == 'M' && b.data[1] == 'Z' && ChecksumOk(&b)) {
             wchar_t exe[MAX_PATH], neu[MAX_PATH + 8], old[MAX_PATH + 8];
             ExePaths(exe, neu, old);
             HANDLE f = CreateFileW(neu, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -833,8 +883,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
     RegisterClassW(&wc);
     g_wnd = CreateWindowW(L"ClickFixWnd", L"ClickFix", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hi, NULL);
 
-    g_iconOn  = LoadIconW(NULL, (LPCWSTR)IDI_SHIELD);
-    g_iconOff = LoadIconW(NULL, (LPCWSTR)IDI_WARNING);
+    int ix = GetSystemMetrics(SM_CXSMICON), iy = GetSystemMetrics(SM_CYSMICON);
+    g_iconOn  = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, ix, iy, 0);
+    g_iconOff = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP_PAUSED), IMAGE_ICON, ix, iy, 0);
+    if (!g_iconOn)  g_iconOn  = LoadIconW(NULL, (LPCWSTR)IDI_SHIELD);   // built without ClickFix.rc
+    if (!g_iconOff) g_iconOff = LoadIconW(NULL, (LPCWSTR)IDI_WARNING);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_wnd; g_nid.uID = 1;
