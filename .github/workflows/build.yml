@@ -1,0 +1,69 @@
+# Builds ClickFix.exe on GitHub's servers.
+#  - On every push: checks that the code compiles; the exe is available under Actions → the run → Artifacts.
+#  - When a release is published (tag like v1.5): builds the exe with that version number
+#    and attaches ClickFix.exe + ClickFix.exe.sha256 to the release automatically.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+
+      - name: Work out the version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            VER="${{ github.event.release.tag_name }}"
+            VER="${VER#v}"
+          else
+            VER=$(grep -oP '#define APP_VERSION_NUM \K[0-9.]+' ClickFix.c)
+          fi
+          IFS=. read -r MA MI PA <<< "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "major=${MA:-0}" >> "$GITHUB_OUTPUT"
+          echo "minor=${MI:-0}" >> "$GITHUB_OUTPUT"
+          echo "patch=${PA:-0}" >> "$GITHUB_OUTPUT"
+          echo "Version: $VER"
+
+      - name: Build
+        run: |
+          x86_64-w64-mingw32-windres ClickFix.rc -O coff -o ClickFix.res \
+            -DVER_MAJOR=${{ steps.ver.outputs.major }} \
+            -DVER_MINOR=${{ steps.ver.outputs.minor }} \
+            -DVER_PATCH=${{ steps.ver.outputs.patch }}
+          x86_64-w64-mingw32-gcc -O2 -Wall -municode -mwindows -static \
+            -DAPP_VERSION_NUM=${{ steps.ver.outputs.version }} \
+            -o ClickFix.exe ClickFix.c ClickFix.res \
+            -luser32 -lshell32 -lsetupapi -ladvapi32 -lwinhttp -lbcrypt
+          sha256sum ClickFix.exe > ClickFix.exe.sha256
+          cat ClickFix.exe.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClickFix-${{ steps.ver.outputs.version }}
+          path: |
+            ClickFix.exe
+            ClickFix.exe.sha256
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" ClickFix.exe ClickFix.exe.sha256 --clobber
