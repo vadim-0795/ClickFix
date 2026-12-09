@@ -18,7 +18,7 @@
 
 // The version can be set at build time: -DAPP_VERSION_NUM=1.5 (GitHub Actions takes it from the release tag)
 #ifndef APP_VERSION_NUM
-#define APP_VERSION_NUM 1.4
+#define APP_VERSION_NUM 1.4.1
 #endif
 #define WSTR2(x) L ## #x
 #define WSTR(x)  WSTR2(x)
@@ -438,39 +438,52 @@ static BOOL FilterSide(SideState *x, BOOL down, DWORD t) {
 // ---------------------------------------------------------------- click tester
 // A window that logs every physical button event inside it, with the gap since the
 // previous release and what ClickFix did with it. Helps to see the chatter and pick a threshold.
+//
+// The window runs on its OWN thread. The mouse hook lives on the main thread and holds
+// releases back for a few ms (drag protection); a window on the same thread would sit in
+// Windows' modal caption-button loop waiting for that release while the timer that sends it
+// can't run, so close/minimize would never work.
 enum { BT_LEFT, BT_RIGHT, BT_MIDDLE, BT_BACK, BT_FWD, BT_N };
 enum { RES_PASS, RES_BLOCK, RES_DELAY };
 typedef struct { BYTE btn, down, result; DWORD value; } TestEv;  // value: gap (down) or hold (up), 0 = n/a
 
-static HWND g_tester, g_tHint, g_tStats, g_tList, g_tClear;
+static volatile HWND g_tester;               // tester window (tester thread)
+static volatile LONG g_tStarting = 0;
+static HWND g_tHint, g_tStats, g_tList, g_tClear;   // tester thread only
 static HFONT g_tFontUi, g_tFontMono;
+static CRITICAL_SECTION g_tLock;             // guards the ring buffer
 static TestEv g_tBuf[256];
-static unsigned g_tHead = 0, g_tTail = 0;  // ring buffer, hook and window share the main thread
-static DWORD g_tLastDown[BT_N], g_tLastUp[BT_N];
-static BOOL  g_tTracking[BT_N];            // the press was inside the tester, so log its release too
-static LONG  g_tPresses[BT_N], g_tBlocked[BT_N];
+static unsigned g_tHead = 0, g_tTail = 0;
+static DWORD g_tLastDown[BT_N], g_tLastUp[BT_N];   // main (hook) thread only
+static BOOL  g_tTracking[BT_N];
+static LONG  g_tPresses[BT_N], g_tBlocked[BT_N];   // tester thread only
 static DWORD g_tMinGap[BT_N];
 
+// Called from the mouse hook (main thread)
 static void TesterRecord(int btn, BOOL down, int result, DWORD t, POINT pt) {
-    if (!g_tester) return;
+    HWND tw = g_tester;
+    if (!tw) return;
     if (down) {
-        if (GetAncestor(WindowFromPoint(pt), GA_ROOT) != g_tester) { g_tTracking[btn] = FALSE; return; }
+        if (GetAncestor(WindowFromPoint(pt), GA_ROOT) != tw) { g_tTracking[btn] = FALSE; return; }
         g_tTracking[btn] = TRUE;
     } else if (!g_tTracking[btn]) {
         return;
     }
-    TestEv *e = &g_tBuf[g_tHead % 256];
-    e->btn = (BYTE)btn; e->down = (BYTE)down; e->result = (BYTE)result;
+    TestEv e;
+    e.btn = (BYTE)btn; e.down = (BYTE)down; e.result = (BYTE)result;
     if (down) {
-        e->value = g_tLastUp[btn] ? t - g_tLastUp[btn] : 0;
+        e.value = g_tLastUp[btn] ? t - g_tLastUp[btn] : 0;
         g_tLastDown[btn] = t;
     } else {
-        e->value = g_tLastDown[btn] ? t - g_tLastDown[btn] : 0;
+        e.value = g_tLastDown[btn] ? t - g_tLastDown[btn] : 0;
         g_tLastUp[btn] = t;
     }
+    EnterCriticalSection(&g_tLock);
+    g_tBuf[g_tHead % 256] = e;
     g_tHead++;
     if (g_tHead - g_tTail > 256) g_tTail = g_tHead - 256;
-    PostMessageW(g_wnd, WM_TESTER_EV, 0, 0);
+    LeaveCriticalSection(&g_tLock);
+    PostMessageW(tw, WM_TESTER_EV, 0, 0);
 }
 
 static void TesterUpdateStats(void) {
@@ -486,13 +499,17 @@ static void TesterUpdateStats(void) {
     SetWindowTextW(g_tStats, all[0] ? all : T(TX_STATS_NONE));
 }
 
+// Tester thread: move new events from the ring buffer into the list
 static void TesterFlushEvents(void) {
     static const int names[BT_N] = {TX_B_LEFT, TX_B_RIGHT, TX_B_MIDDLE, TX_B_BACK, TX_B_FWD};
-    if (!g_tester) { g_tTail = g_tHead; return; }
+    TestEv evs[256]; int n = 0;
+    EnterCriticalSection(&g_tLock);
+    while (g_tTail != g_tHead && n < 256) evs[n++] = g_tBuf[g_tTail++ % 256];
+    LeaveCriticalSection(&g_tLock);
+    if (!n) return;
     SendMessageW(g_tList, WM_SETREDRAW, FALSE, 0);
-    while (g_tTail != g_tHead) {
-        TestEv *e = &g_tBuf[g_tTail % 256];
-        g_tTail++;
+    for (int i = 0; i < n; i++) {
+        TestEv *e = &evs[i];
         SYSTEMTIME st; GetLocalTime(&st);
         wchar_t val[48] = L"", res[48] = L"", line[256];
         if (e->value) swprintf(val, 48, e->down ? T(TX_GAP) : T(TX_HOLD), e->value);
@@ -519,7 +536,6 @@ static void TesterClear(void) {
     SendMessageW(g_tList, LB_RESETCONTENT, 0, 0);
     ZeroMemory(g_tPresses, sizeof(g_tPresses)); ZeroMemory(g_tBlocked, sizeof(g_tBlocked));
     ZeroMemory(g_tMinGap, sizeof(g_tMinGap));
-    ZeroMemory(g_tLastDown, sizeof(g_tLastDown)); ZeroMemory(g_tLastUp, sizeof(g_tLastUp));
     TesterUpdateStats();
 }
 
@@ -551,26 +567,31 @@ static LRESULT CALLBACK TesterProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_tClear, WM_SETFONT, (WPARAM)g_tFontUi, FALSE);
         return 0;
     }
+    case WM_TESTER_EV: TesterFlushEvents(); return 0;
     case WM_SIZE: TesterLayout(h); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO *)lp)->ptMinTrackSize.x = 520; ((MINMAXINFO *)lp)->ptMinTrackSize.y = 360; return 0;
     case WM_CTLCOLORSTATIC: SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
     case WM_COMMAND:
         if (LOWORD(wp) == ID_TESTER_CLEAR) TesterClear();
         return 0;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
     case WM_DESTROY:
-        if (g_tFontMono) { DeleteObject(g_tFontMono); g_tFontMono = NULL; }
         g_tester = NULL;
+        if (g_tFontMono) { DeleteObject(g_tFontMono); g_tFontMono = NULL; }
+        PostQuitMessage(0);  // ends the tester thread's message loop
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void OpenTester(void) {
-    if (g_tester) { ShowWindow(g_tester, SW_RESTORE); SetForegroundWindow(g_tester); return; }
-    static BOOL registered = FALSE;
+static DWORD WINAPI TesterThread(LPVOID unused) {
+    (void)unused;
     HINSTANCE hi = GetModuleHandleW(NULL);
-    if (!registered) {
-        WNDCLASSEXW wc = {sizeof(wc)};
+    WNDCLASSEXW wc = {sizeof(wc)};
+    if (!GetClassInfoExW(hi, L"ClickFixTester", &wc)) {
+        wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = TesterProc; wc.hInstance = hi; wc.lpszClassName = L"ClickFixTester";
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
@@ -578,20 +599,43 @@ static void OpenTester(void) {
         wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
                                        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
         RegisterClassExW(&wc);
-        registered = TRUE;
     }
-        ZeroMemory(g_tPresses, sizeof(g_tPresses)); ZeroMemory(g_tBlocked, sizeof(g_tBlocked));
-    ZeroMemory(g_tMinGap, sizeof(g_tMinGap)); ZeroMemory(g_tTracking, sizeof(g_tTracking));
-    ZeroMemory(g_tLastDown, sizeof(g_tLastDown)); ZeroMemory(g_tLastUp, sizeof(g_tLastUp));
-    g_tTail = g_tHead;
+    ZeroMemory(g_tPresses, sizeof(g_tPresses)); ZeroMemory(g_tBlocked, sizeof(g_tBlocked));
+    ZeroMemory(g_tMinGap, sizeof(g_tMinGap));
+    EnterCriticalSection(&g_tLock); g_tTail = g_tHead; LeaveCriticalSection(&g_tLock);
+
     wchar_t title[64];
     swprintf(title, 64, L"ClickFix %ls — %ls", APP_VERSION, T(TX_TESTER));
-    g_tester = CreateWindowExW(0, L"ClickFixTester", title, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
-                               CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, NULL, NULL, hi, NULL);
-    if (!g_tester) return;
-    TesterUpdateStats();
-    ShowWindow(g_tester, SW_SHOWNORMAL);
-    SetForegroundWindow(g_tester);
+    HWND w = CreateWindowExW(0, L"ClickFixTester", title, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, NULL, NULL, hi, NULL);
+    if (w) {
+        TesterUpdateStats();
+        ShowWindow(w, SW_SHOWNORMAL);
+        SetForegroundWindow(w);
+        g_tester = w;
+    }
+    InterlockedExchange(&g_tStarting, 0);
+    if (!w) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(w, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return 0;
+}
+
+// Main thread (tray menu or /tester)
+static void OpenTester(void) {
+    HWND w = g_tester;
+    if (w) {
+        if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
+        SetForegroundWindow(w);
+        return;
+    }
+    if (InterlockedCompareExchange(&g_tStarting, 1, 0) != 0) return;
+    ZeroMemory(g_tTracking, sizeof(g_tTracking));
+    ZeroMemory(g_tLastDown, sizeof(g_tLastDown)); ZeroMemory(g_tLastUp, sizeof(g_tLastUp));
+    HANDLE th = CreateThread(NULL, 0, TesterThread, NULL, 0, NULL);
+    if (th) CloseHandle(th); else InterlockedExchange(&g_tStarting, 0);
 }
 
 static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
@@ -1014,7 +1058,6 @@ static void OnCommand(HWND h, UINT id) {
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_BLOCKED: UpdateTip(); return 0;
-    case WM_TESTER_EV: TesterFlushEvents(); return 0;
     case WM_UPD_CHECKED: OnUpdateChecked((int)wp, (BOOL)lp); return 0;
     case WM_UPD_DOWNLOADED:
         if (wp) FinishInstall(h); else FailInstall();
@@ -1050,6 +1093,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
     (void)prev; (void)show;
+    InitializeCriticalSection(&g_tLock);
     LoadSettings();
     ApplyLanguage();
     BOOL updated = cmd && wcsstr(cmd, L"/updated") != NULL;
